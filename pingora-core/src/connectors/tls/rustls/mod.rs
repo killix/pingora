@@ -252,23 +252,29 @@ where
     }
 }
 
+/// Certificate verification mode for the custom verifier.
 #[derive(Debug)]
 enum VerificationMode {
+    /// Skip only hostname verification (still validates certificate chain).
     SkipHostname,
+    /// Skip all certificate verification (insecure, use with caution).
     SkipAll,
+    /// Full verification (delegates to WebPkiServerVerifier).
+    /// Note: This variant is included for completeness to make the verifier
+    /// self-contained and explicit about all possible modes.
+    #[allow(dead_code)]
     Full,
-    // Note: "Full" Included for completeness, making this verifier self-contained
-    // and explicit about all possible verification modes, not just exceptions.
 }
 
+/// Custom certificate verifier that supports different verification modes.
 #[derive(Debug)]
-pub struct CustomServerCertVerifier {
+struct CustomServerCertVerifier {
     delegate: Arc<WebPkiServerVerifier>,
     verification_mode: VerificationMode,
 }
 
 impl CustomServerCertVerifier {
-    pub fn new(delegate: Arc<WebPkiServerVerifier>, verification_mode: VerificationMode) -> Self {
+    fn new(delegate: Arc<WebPkiServerVerifier>, verification_mode: VerificationMode) -> Self {
         Self {
             delegate,
             verification_mode,

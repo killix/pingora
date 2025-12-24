@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::common::{
+    bytes_to_ip_string, log_san_truncation, log_skipped_san_type, normalize_time_to_rfc3339,
+    AltNamesResult, CertificateFields, MAX_ALT_NAMES, MAX_CERT_DER_SIZE,
+};
 use ouroboros::self_referencing;
 use pingora_error::Result;
 use pingora_rustls::CertificateDer;
@@ -92,6 +96,263 @@ pub fn get_common_name(x509cert: &WrappedX509) -> Option<String> {
 /// see https://en.wikipedia.org/wiki/X.509#Structure_of_a_certificate
 pub fn get_not_after(x509cert: &WrappedX509) -> String {
     x509cert.borrow_cert().validity.not_after.to_string()
+}
+
+/// Return the full subject Distinguished Name (DN) as a string from raw DER bytes.
+pub fn get_subject_name_bytes(cert: &[u8]) -> Option<String> {
+    let (_, x509cert) = x509_parser::certificate::X509Certificate::from_der(cert).ok()?;
+    let subject = x509cert.subject.to_string();
+    if subject.is_empty() {
+        None
+    } else {
+        Some(subject)
+    }
+}
+
+/// Return the full issuer Distinguished Name (DN) as a string from raw DER bytes.
+pub fn get_issuer_name_bytes(cert: &[u8]) -> Option<String> {
+    let (_, x509cert) = x509_parser::certificate::X509Certificate::from_der(cert).ok()?;
+    let issuer = x509cert.issuer.to_string();
+    if issuer.is_empty() {
+        None
+    } else {
+        Some(issuer)
+    }
+}
+
+/// Return the Subject Alternative Names (SANs) as a vector of strings from raw DER bytes.
+pub fn get_subject_alt_names_bytes(cert: &[u8]) -> Vec<String> {
+    let Ok((_, x509cert)) = x509_parser::certificate::X509Certificate::from_der(cert) else {
+        return Vec::new();
+    };
+    get_subject_alt_names_x509(&x509cert)
+}
+
+/// Return the Issuer Alternative Names as a vector of strings from raw DER bytes.
+pub fn get_issuer_alt_names_bytes(cert: &[u8]) -> Vec<String> {
+    let Ok((_, x509cert)) = x509_parser::certificate::X509Certificate::from_der(cert) else {
+        return Vec::new();
+    };
+    get_issuer_alt_names_x509(&x509cert)
+}
+
+/// Extract SANs from an X509Certificate.
+/// Limited to [`MAX_ALT_NAMES`] entries to prevent memory exhaustion.
+fn get_subject_alt_names_x509(x509cert: &X509Certificate<'_>) -> Vec<String> {
+    get_subject_alt_names_x509_with_truncation(x509cert).names
+}
+
+/// Extract SANs from an X509Certificate with truncation tracking.
+/// Limited to [`MAX_ALT_NAMES`] entries to prevent memory exhaustion.
+fn get_subject_alt_names_x509_with_truncation(x509cert: &X509Certificate<'_>) -> AltNamesResult {
+    x509cert
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .map(|san_ext| {
+            // First, filter to get only valid/supported SAN types
+            let valid_names: Vec<String> = san_ext
+                .value
+                .general_names
+                .iter()
+                .filter_map(|name| general_name_to_string(name))
+                .collect();
+
+            // Check if we need to truncate based on valid entries count
+            let was_truncated = valid_names.len() > MAX_ALT_NAMES;
+            if was_truncated {
+                log_san_truncation("SANs");
+            }
+
+            // Truncate if necessary
+            let names = if was_truncated {
+                valid_names.into_iter().take(MAX_ALT_NAMES).collect()
+            } else {
+                valid_names
+            };
+
+            if was_truncated {
+                AltNamesResult::truncated(names)
+            } else {
+                AltNamesResult::new(names)
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// Extract Issuer Alternative Names from an X509Certificate.
+/// Limited to [`MAX_ALT_NAMES`] entries to prevent memory exhaustion.
+fn get_issuer_alt_names_x509(x509cert: &X509Certificate<'_>) -> Vec<String> {
+    get_issuer_alt_names_x509_with_truncation(x509cert).names
+}
+
+/// Extract Issuer Alternative Names from an X509Certificate with truncation tracking.
+/// Limited to [`MAX_ALT_NAMES`] entries to prevent memory exhaustion.
+fn get_issuer_alt_names_x509_with_truncation(x509cert: &X509Certificate<'_>) -> AltNamesResult {
+    use x509_parser::extensions::ParsedExtension;
+    use x509_parser::oid_registry::OID_X509_EXT_ISSUER_ALT_NAME;
+
+    // Access the issuer alternative name extension via get_extension_unique
+    x509cert
+        .get_extension_unique(&OID_X509_EXT_ISSUER_ALT_NAME)
+        .ok()
+        .flatten()
+        .and_then(|ext| match ext.parsed_extension() {
+            ParsedExtension::IssuerAlternativeName(ian) => {
+                // First, filter to get only valid/supported IAN types
+                let valid_names: Vec<String> = ian
+                    .general_names
+                    .iter()
+                    .filter_map(|name| general_name_to_string(name))
+                    .collect();
+
+                // Check if we need to truncate based on valid entries count
+                let was_truncated = valid_names.len() > MAX_ALT_NAMES;
+                if was_truncated {
+                    log_san_truncation("IANs");
+                }
+
+                // Truncate if necessary
+                let names = if was_truncated {
+                    valid_names.into_iter().take(MAX_ALT_NAMES).collect()
+                } else {
+                    valid_names
+                };
+
+                Some(if was_truncated {
+                    AltNamesResult::truncated(names)
+                } else {
+                    AltNamesResult::new(names)
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Convert a GeneralName to a string representation.
+/// Supports DNS names, email addresses, URIs, IP addresses, and Directory names.
+fn general_name_to_string(name: &x509_parser::extensions::GeneralName<'_>) -> Option<String> {
+    use x509_parser::extensions::GeneralName;
+
+    match name {
+        GeneralName::DNSName(dns) => Some(dns.to_string()),
+        GeneralName::RFC822Name(email) => Some(email.to_string()),
+        GeneralName::URI(uri) => Some(uri.to_string()),
+        GeneralName::IPAddress(ip_bytes) => bytes_to_ip_string(ip_bytes),
+        GeneralName::DirectoryName(dn) => Some(dn.to_string()),
+        name => {
+            // Log the type discriminant only, not the value which may contain sensitive data
+            let (type_name, is_auth_relevant) = match name {
+                // OtherName can contain authentication data (e.g., UPN in AD)
+                GeneralName::OtherName(_, _) => ("OtherName", true),
+                GeneralName::X400Address(_) => ("X400Address", false),
+                GeneralName::EDIPartyName(_) => ("EDIPartyName", false),
+                GeneralName::RegisteredID(_) => ("RegisteredID", false),
+                _ => ("Unknown", false),
+            };
+            log_skipped_san_type(type_name, is_auth_relevant);
+            None
+        }
+    }
+}
+
+
+/// Return the common name from raw DER bytes.
+pub fn get_common_name_bytes(cert: &[u8]) -> Option<String> {
+    let (_, x509cert) = x509_parser::certificate::X509Certificate::from_der(cert).ok()?;
+    let cn = x509cert
+        .subject
+        .iter_common_name()
+        .filter_map(|a| a.as_str().ok())
+        .map(|a| a.to_string())
+        .next();
+    cn
+}
+
+/// Extract all certificate fields from raw DER bytes in a single parse operation.
+///
+/// This is more efficient than calling individual `get_*_bytes` functions when
+/// multiple fields are needed, as it only parses the DER certificate once.
+///
+/// Returns `CertificateFields::default()` if DER parsing fails, with a warning log
+/// indicating the failure reason.
+///
+/// # Time Format
+/// The `not_before` and `not_after` fields are normalized to RFC 3339 format
+/// for cross-backend consistency.
+pub fn extract_certificate_fields(cert: &[u8]) -> CertificateFields {
+    let x509cert = match x509_parser::certificate::X509Certificate::from_der(cert) {
+        Ok((_, cert)) => cert,
+        Err(e) => {
+            // Security: Log at warn level so operators can detect malformed certificates
+            log::warn!(
+                "Failed to parse DER certificate ({} bytes): {:?}",
+                cert.len(),
+                e
+            );
+            return CertificateFields::default();
+        }
+    };
+
+    let organization = get_organization_x509(&x509cert);
+    let serial_number = Some(x509cert.raw_serial_as_string());
+
+    let subject = x509cert.subject.to_string();
+    let subject_name = if subject.is_empty() {
+        None
+    } else {
+        Some(subject)
+    };
+
+    let issuer = x509cert.issuer.to_string();
+    let issuer_name = if issuer.is_empty() {
+        None
+    } else {
+        Some(issuer)
+    };
+
+    let common_name = x509cert
+        .subject
+        .iter_common_name()
+        .filter_map(|a| a.as_str().ok())
+        .map(|a| a.to_string())
+        .next();
+
+    // Use with_truncation variants for accurate truncation tracking
+    let san_result = get_subject_alt_names_x509_with_truncation(&x509cert);
+    let ian_result = get_issuer_alt_names_x509_with_truncation(&x509cert);
+    let alt_names_truncated = san_result.was_truncated || ian_result.was_truncated;
+
+    // Extract validity period and normalize to RFC 3339 for cross-backend consistency
+    let not_before = normalize_time_to_rfc3339(&x509cert.validity.not_before.to_string());
+    let not_after = normalize_time_to_rfc3339(&x509cert.validity.not_after.to_string());
+
+    // Store the raw DER bytes for direct certificate access, with size limit
+    let cert_der = if cert.len() <= MAX_CERT_DER_SIZE {
+        cert.to_vec()
+    } else {
+        log::warn!(
+            "Certificate DER size ({} bytes) exceeds MAX_CERT_DER_SIZE ({}), not storing",
+            cert.len(),
+            MAX_CERT_DER_SIZE
+        );
+        Vec::new()
+    };
+
+    CertificateFields {
+        organization,
+        serial_number,
+        subject_name,
+        subject_alt_names: san_result.names,
+        issuer_name,
+        issuer_alt_names: ian_result.names,
+        alt_names_truncated,
+        common_name,
+        not_before,
+        not_after,
+        cert_der,
+    }
 }
 
 /// This type contains a list of one or more certificates and an associated private key. The leaf
@@ -220,5 +481,65 @@ impl Hash for CertKey {
 impl<'a> From<&'a WrappedX509> for CertificateDer<'static> {
     fn from(value: &'a WrappedX509) -> Self {
         CertificateDer::from(value.borrow_raw_cert().as_slice().to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod bytes_to_ip_tests {
+        use super::*;
+
+        #[test]
+        fn test_ipv4_conversion() {
+            let result = bytes_to_ip_string(&[192, 168, 1, 1]);
+            assert_eq!(result, Some("192.168.1.1".to_string()));
+        }
+
+        #[test]
+        fn test_ipv6_conversion() {
+            let ipv6_bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            let result = bytes_to_ip_string(&ipv6_bytes);
+            assert_eq!(result, Some("::1".to_string()));
+        }
+
+        #[test]
+        fn test_invalid_length() {
+            assert_eq!(bytes_to_ip_string(&[1, 2, 3]), None);
+            assert_eq!(bytes_to_ip_string(&[1, 2, 3, 4, 5]), None);
+            assert_eq!(bytes_to_ip_string(&[]), None);
+        }
+    }
+
+    mod certificate_fields_tests {
+        use super::*;
+
+        #[test]
+        fn test_default_fields() {
+            let fields = CertificateFields::default();
+            assert!(fields.organization.is_none());
+            assert!(fields.serial_number.is_none());
+            assert!(fields.subject_name.is_none());
+            assert!(fields.subject_alt_names.is_empty());
+            assert!(fields.issuer_name.is_none());
+            assert!(fields.issuer_alt_names.is_empty());
+            assert!(fields.common_name.is_none());
+        }
+
+        #[test]
+        fn test_extract_invalid_der() {
+            let invalid_der = b"not a valid certificate";
+            let fields = extract_certificate_fields(invalid_der);
+            // Should return defaults for invalid input
+            assert!(fields.organization.is_none());
+            assert!(fields.subject_name.is_none());
+        }
+
+        #[test]
+        fn test_extract_empty_input() {
+            let fields = extract_certificate_fields(&[]);
+            assert!(fields.organization.is_none());
+        }
     }
 }

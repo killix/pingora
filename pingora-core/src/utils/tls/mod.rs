@@ -12,6 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod common;
+pub use common::{
+    bytes_to_ip_addr, bytes_to_ip_string, log_skipped_san_type, normalize_time_to_rfc3339,
+    san_truncation_count, skipped_san_type_count, string_truncation_count,
+    truncate_optional_string_field, truncate_san_entry, truncate_string_field, AltNamesResult,
+    CertificateFields, MAX_ALT_NAMES, MAX_CERT_DER_SIZE, MAX_SAN_ENTRY_SIZE, MAX_STRING_FIELD_SIZE,
+};
+
 #[cfg(feature = "openssl_derived")]
 mod boringssl_openssl;
 
