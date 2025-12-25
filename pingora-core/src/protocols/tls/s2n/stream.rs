@@ -20,7 +20,7 @@ use crate::protocols::{
     UniqueIDType, ALPN,
 };
 use crate::tls::TlsStream as S2NTlsStream;
-use crate::utils::tls::get_organization_serial_bytes;
+use crate::utils::tls::extract_certificate_fields;
 use async_trait::async_trait;
 use log::debug;
 use pingora_s2n::hash_certificate;
@@ -185,6 +185,12 @@ where
     pub fn ssl_digest(&self) -> Option<Arc<SslDigest>> {
         self.digest.clone()
     }
+
+    /// Attempts to obtain a mutable reference to the SslDigest.
+    /// This method returns `None` if the SslDigest is currently held by other references.
+    pub(crate) fn ssl_digest_mut(&mut self) -> Option<&mut SslDigest> {
+        Arc::get_mut(self.digest.as_mut()?)
+    }
 }
 
 impl<T> AsyncRead for TlsStream<T>
@@ -281,7 +287,12 @@ where
 
 impl SslDigest {
     fn from_stream<T: AsyncRead + AsyncWrite + Unpin>(stream: Option<&S2NTlsStream<T>>) -> Self {
-        let conn = stream.unwrap().as_ref();
+        let Some(stream) = stream else {
+            log::warn!("SslDigest::from_stream called with None stream");
+            return SslDigest::builder().build();
+        };
+
+        let conn = stream.as_ref();
 
         let cipher = conn.cipher_suite().unwrap_or_default().to_string();
         let version = conn
@@ -290,29 +301,35 @@ impl SslDigest {
             .unwrap_or_default()
             .to_string();
 
-        let mut organization = None;
-        let mut serial_number = None;
-        let mut cert_digest = None;
+        let mut cert_digest = Vec::new();
+        let mut fields = Default::default();
 
         if let Ok(cert_chain) = conn.peer_cert_chain() {
             if let Some(Ok(cert)) = cert_chain.iter().next() {
                 if let Ok(raw_cert) = cert.der() {
-                    if let Ok((org, serial)) = get_organization_serial_bytes(raw_cert) {
-                        organization = org;
-                        serial_number = Some(serial);
-                    }
-                    cert_digest = Some(hash_certificate(raw_cert));
+                    cert_digest = hash_certificate(raw_cert);
+                    // Extract all certificate fields with a single DER parse operation
+                    fields = extract_certificate_fields(raw_cert);
                 }
             }
         }
 
-        SslDigest::new(
-            cipher,
-            version,
-            organization,
-            serial_number,
-            cert_digest.unwrap_or_default(),
-        )
+        SslDigest::builder()
+            .cipher(cipher)
+            .version(version)
+            .organization(fields.organization)
+            .serial_number(fields.serial_number)
+            .cert_digest(cert_digest)
+            .subject_name(fields.subject_name)
+            .subject_alt_names(fields.subject_alt_names)
+            .issuer_name(fields.issuer_name)
+            .issuer_alt_names(fields.issuer_alt_names)
+            .alt_names_truncated(fields.alt_names_truncated)
+            .common_name(fields.common_name)
+            .not_before(fields.not_before)
+            .not_after(fields.not_after)
+            .cert_der(fields.cert_der)
+            .build()
     }
 }
 

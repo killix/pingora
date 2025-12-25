@@ -16,7 +16,11 @@ use crate::protocols::digest::TimingDigest;
 use crate::protocols::tls::{SslDigest, ALPN};
 use crate::protocols::{Peek, Ssl, UniqueID, UniqueIDType};
 use crate::tls::{self, ssl, tokio_ssl::SslStream as InnerSsl};
-use crate::utils::tls::{get_organization, get_serial};
+use crate::utils::tls::{
+    get_common_name, get_issuer_alt_names_with_truncation, get_issuer_name, get_not_after,
+    get_not_before, get_organization, get_serial, get_subject_alt_names_with_truncation,
+    get_subject_name,
+};
 use log::warn;
 use pingora_error::{ErrorType::*, OrErr, Result};
 use std::pin::Pin;
@@ -193,23 +197,105 @@ impl<T> Ssl for SslStream<T> {
 
 impl SslDigest {
     pub fn from_ssl(ssl: &SslRef) -> Self {
+        use crate::utils::tls::MAX_CERT_DER_SIZE;
+
         let cipher = match ssl.current_cipher() {
             Some(c) => c.name(),
             None => "",
         };
 
-        let (cert_digest, org, sn) = match ssl.peer_certificate() {
+        let (
+            cert_digest,
+            org,
+            sn,
+            subject_name,
+            subject_alt_names,
+            issuer_name,
+            issuer_alt_names,
+            alt_names_truncated,
+            common_name,
+            not_before,
+            not_after,
+            cert_der,
+        ) = match ssl.peer_certificate() {
             Some(cert) => {
                 let cert_digest = match cert.digest(MessageDigest::sha256()) {
                     Ok(c) => c.as_ref().to_vec(),
-                    Err(_) => Vec::new(),
+                    Err(e) => {
+                        log::warn!("Failed to compute certificate digest: {:?}", e);
+                        Vec::new()
+                    }
                 };
-                (cert_digest, get_organization(&cert), get_serial(&cert).ok())
+
+                // Extract raw DER bytes with size limit
+                let cert_der = match cert.to_der() {
+                    Ok(der) if der.len() <= MAX_CERT_DER_SIZE => der,
+                    Ok(der) => {
+                        log::warn!(
+                            "Certificate DER size ({} bytes) exceeds MAX_CERT_DER_SIZE ({}), not storing",
+                            der.len(),
+                            MAX_CERT_DER_SIZE
+                        );
+                        Vec::new()
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to export certificate to DER: {:?}", e);
+                        Vec::new()
+                    }
+                };
+
+                // Use the with_truncation variants for accurate truncation tracking
+                let san_result = get_subject_alt_names_with_truncation(&cert);
+                let ian_result = get_issuer_alt_names_with_truncation(&cert);
+                let alt_names_truncated = san_result.was_truncated || ian_result.was_truncated;
+
+                (
+                    cert_digest,
+                    get_organization(&cert),
+                    get_serial(&cert).ok(),
+                    get_subject_name(&cert),
+                    san_result.names,
+                    get_issuer_name(&cert),
+                    ian_result.names,
+                    alt_names_truncated,
+                    get_common_name(&cert),
+                    get_not_before(&cert),
+                    get_not_after(&cert),
+                    cert_der,
+                )
             }
-            None => (Vec::new(), None, None),
+            None => (
+                Vec::new(),
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+                false,
+                None,
+                None,
+                None,
+                Vec::new(),
+            ),
         };
 
-        SslDigest::new(cipher, ssl.version_str(), org, sn, cert_digest)
+        SslDigest::builder()
+            .cipher(cipher)
+            .version(ssl.version_str())
+            .organization(org)
+            .serial_number(sn)
+            .cert_digest(cert_digest)
+            .subject_name(subject_name)
+            .subject_alt_names(subject_alt_names)
+            .issuer_name(issuer_name)
+            .issuer_alt_names(issuer_alt_names)
+            .alt_names_truncated(alt_names_truncated)
+            .common_name(common_name)
+            .not_before(not_before)
+            .not_after(not_after)
+            .cert_der(cert_der)
+            .build()
     }
 }
 

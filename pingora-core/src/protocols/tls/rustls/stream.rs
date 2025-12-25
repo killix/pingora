@@ -25,7 +25,7 @@ use crate::protocols::{tls::SslDigest, Peek, TimingDigest, UniqueIDType};
 use crate::protocols::{
     GetProxyDigest, GetSocketDigest, GetTimingDigest, SocketDigest, Ssl, UniqueID, ALPN,
 };
-use crate::utils::tls::get_organization_serial_bytes;
+use crate::utils::tls::extract_certificate_fields;
 use pingora_error::ErrorType::{AcceptError, ConnectError, InternalError, TLSHandshakeFailure};
 use pingora_error::{OkOrErr, OrErr, Result};
 use pingora_rustls::TlsStream as RusTlsStream;
@@ -381,16 +381,28 @@ impl SslDigest {
             .map(|cert| hash_certificate(cert))
             .unwrap_or_default();
 
-        let (organization, serial_number) = peer_certificates
+        // Extract all certificate fields with a single DER parse operation
+        let fields = peer_certificates
             .and_then(|certs| certs.first())
-            .map(|cert| get_organization_serial_bytes(cert.as_bytes()))
-            .transpose()
-            .ok()
-            .flatten()
-            .map(|(organization, serial)| (organization, Some(serial)))
+            .map(|c| extract_certificate_fields(c.as_bytes()))
             .unwrap_or_default();
 
-        SslDigest::new(cipher, version, organization, serial_number, cert_digest)
+        SslDigest::builder()
+            .cipher(cipher)
+            .version(version)
+            .organization(fields.organization)
+            .serial_number(fields.serial_number)
+            .cert_digest(cert_digest)
+            .subject_name(fields.subject_name)
+            .subject_alt_names(fields.subject_alt_names)
+            .issuer_name(fields.issuer_name)
+            .issuer_alt_names(fields.issuer_alt_names)
+            .alt_names_truncated(fields.alt_names_truncated)
+            .common_name(fields.common_name)
+            .not_before(fields.not_before)
+            .not_after(fields.not_after)
+            .cert_der(fields.cert_der)
+            .build()
     }
 }
 
