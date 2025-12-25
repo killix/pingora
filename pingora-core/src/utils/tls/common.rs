@@ -30,6 +30,43 @@
 //! [`san_truncation_count()`]. Applications can expose this as a Prometheus metric
 //! or similar for monitoring maliciously large certificates.
 //!
+//! ## Prometheus Integration Example
+//!
+//! ```ignore
+//! use pingora_core::utils::tls::{
+//!     san_truncation_count, skipped_san_type_count, string_truncation_count,
+//! };
+//! use prometheus::{register_int_gauge, IntGauge, Encoder, TextEncoder};
+//!
+//! lazy_static::lazy_static! {
+//!     static ref SAN_TRUNCATION: IntGauge = register_int_gauge!(
+//!         "pingora_tls_san_truncation_total",
+//!         "Number of certificates with truncated SANs/IANs due to MAX_ALT_NAMES limit"
+//!     ).unwrap();
+//!
+//!     static ref SKIPPED_SAN_TYPE: IntGauge = register_int_gauge!(
+//!         "pingora_tls_skipped_san_type_total",
+//!         "Number of unsupported SAN types skipped during certificate parsing"
+//!     ).unwrap();
+//!
+//!     static ref STRING_TRUNCATION: IntGauge = register_int_gauge!(
+//!         "pingora_tls_string_truncation_total",
+//!         "Number of DN strings truncated due to MAX_STRING_FIELD_SIZE limit"
+//!     ).unwrap();
+//! }
+//!
+//! // Call periodically (e.g., every 15 seconds) to update Prometheus gauges
+//! fn update_tls_metrics() {
+//!     SAN_TRUNCATION.set(san_truncation_count() as i64);
+//!     SKIPPED_SAN_TYPE.set(skipped_san_type_count() as i64);
+//!     STRING_TRUNCATION.set(string_truncation_count() as i64);
+//! }
+//!
+//! // Alert rules (Prometheus alerting example):
+//! // - Alert if san_truncation_total increases > 10/hour (potential attack)
+//! // - Alert if skipped_san_type_total increases with mTLS enabled (auth gap)
+//! ```
+//!
 //! # Thread Safety
 //!
 //! The truncation counter uses `Ordering::Relaxed` which provides atomic increments
@@ -42,7 +79,7 @@
 //! synchronization primitive.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Maximum number of Subject/Issuer Alternative Names to extract.
 ///
@@ -134,6 +171,20 @@ static STRING_TRUNCATION_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Uses `Ordering::Relaxed` - see module-level documentation for implications.
 static SKIPPED_SAN_TYPE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Flag for strict mTLS mode.
+///
+/// When enabled, authentication-relevant SAN types that cannot be extracted
+/// (e.g., DirectoryName on OpenSSL) will cause an error instead of being
+/// silently skipped.
+///
+/// # Default
+/// Disabled (false) for backward compatibility.
+///
+/// # Thread Safety
+/// Uses `Ordering::SeqCst` for configuration changes to ensure visibility
+/// across all threads immediately.
+static STRICT_MTLS_SAN_MODE: AtomicBool = AtomicBool::new(false);
+
 /// Returns the total number of SAN truncation events since process start.
 ///
 /// This counter is incremented when certificate SANs or IANs exceed [`MAX_ALT_NAMES`].
@@ -221,6 +272,65 @@ pub fn reset_skipped_san_type_count() {
     SKIPPED_SAN_TYPE_COUNTER.store(0, Ordering::Relaxed);
 }
 
+/// Enable or disable strict mTLS SAN mode.
+///
+/// When enabled, authentication-relevant SAN types that cannot be extracted
+/// by the current TLS backend will cause [`log_skipped_san_type`] to panic
+/// instead of just logging a warning.
+///
+/// # Use Cases
+///
+/// Enable this in mTLS deployments where:
+/// - Certificates use DirectoryName SANs for identity (common in enterprise PKI)
+/// - Missing SAN extraction could cause silent authentication failures
+/// - You prefer failing fast over potentially insecure silent degradation
+///
+/// # When to Enable
+///
+/// ```ignore
+/// use pingora_core::utils::tls::set_strict_mtls_san_mode;
+///
+/// // Enable at application startup, before accepting any connections
+/// set_strict_mtls_san_mode(true);
+/// ```
+///
+/// # Behavior When Enabled
+///
+/// - DirectoryName SANs on OpenSSL/BoringSSL backend: **PANIC**
+/// - OtherName SANs (may contain UPN for AD): **PANIC**
+/// - Non-authentication-relevant SANs (X400Address, EDIPartyName, RegisteredID): **WARNING only**
+///
+/// # Default
+///
+/// Disabled (`false`) for backward compatibility.
+///
+/// # Thread Safety
+///
+/// This function uses `Ordering::SeqCst` to ensure the change is immediately
+/// visible to all threads. It is safe to call from any thread, but should
+/// typically be set once at application startup.
+pub fn set_strict_mtls_san_mode(enabled: bool) {
+    STRICT_MTLS_SAN_MODE.store(enabled, Ordering::SeqCst);
+    if enabled {
+        log::info!(
+            "Strict mTLS SAN mode enabled: authentication-relevant unsupported SAN types will cause errors"
+        );
+    } else {
+        log::info!("Strict mTLS SAN mode disabled");
+    }
+}
+
+/// Check if strict mTLS SAN mode is currently enabled.
+///
+/// See [`set_strict_mtls_san_mode`] for details on what this mode does.
+///
+/// # Returns
+/// * `true` - Strict mode is enabled; unsupported auth-relevant SANs cause errors
+/// * `false` - Normal mode; unsupported SANs are logged and skipped
+pub fn is_strict_mtls_san_mode() -> bool {
+    STRICT_MTLS_SAN_MODE.load(Ordering::SeqCst)
+}
+
 /// Log and count a skipped SAN type.
 ///
 /// This function is called by backends when they encounter a SAN type that
@@ -230,15 +340,49 @@ pub fn reset_skipped_san_type_count() {
 /// # Arguments
 /// * `san_type` - The name of the skipped SAN type (e.g., "DirectoryName", "RegisteredID")
 /// * `is_auth_relevant` - If true, logs at warn level; otherwise at debug level
+///
+/// # Strict mTLS Mode
+///
+/// If [`set_strict_mtls_san_mode(true)`](set_strict_mtls_san_mode) has been called
+/// and `is_auth_relevant` is true, this function will **panic** instead of just
+/// logging a warning. This is intended for mTLS deployments where missing SAN
+/// extraction could cause silent authentication failures.
+///
+/// # Security Note
+/// For mTLS deployments, skipped authentication-relevant SAN types (like DirectoryName)
+/// could lead to silent authentication failures. Monitor [`skipped_san_type_count()`]
+/// and check logs for warnings in production.
+///
+/// # Panics
+///
+/// Panics if:
+/// - [`is_strict_mtls_san_mode()`] returns `true`, AND
+/// - `is_auth_relevant` is `true`
+///
+/// This is intentional - in strict mode, authentication gaps should fail loudly.
 #[inline]
 pub fn log_skipped_san_type(san_type: &str, is_auth_relevant: bool) {
     SKIPPED_SAN_TYPE_COUNTER.fetch_add(1, Ordering::Relaxed);
+
     if is_auth_relevant {
-        log::warn!(
-            "Skipping {} SAN type - may be authentication-relevant. \
-             Consider parsing cert_der directly if this type is needed.",
+        let message = format!(
+            "Skipping {} SAN type - may be authentication-relevant for mTLS. \
+             To access this SAN type: (1) use Rustls or S2N backend which have broader SAN support, \
+             or (2) parse the cert_der field directly with x509_parser crate. \
+             Monitor skipped_san_type_count() metric for frequency.",
             san_type
         );
+
+        if is_strict_mtls_san_mode() {
+            panic!(
+                "STRICT_MTLS_SAN_MODE: {} \
+                 Disable strict mode with set_strict_mtls_san_mode(false) if this is expected, \
+                 or switch to a TLS backend that supports this SAN type.",
+                message
+            );
+        } else {
+            log::warn!("{}", message);
+        }
     } else {
         log::debug!("Skipping unsupported SAN type: {}", san_type);
     }
@@ -616,13 +760,21 @@ fn validate_and_return_rfc3339(s: &str) -> Option<String> {
     };
 
     // Return normalized UTC format
+    // Normalize leap seconds (60) to 59 for broader parser compatibility
     Some(format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        final_year, final_month, final_day, final_hour, final_minute, second
+        final_year, final_month, final_day, final_hour, final_minute, second.min(59)
     ))
 }
 
 /// Helper to get days in a month, accounting for leap years.
+///
+/// # Panics
+///
+/// In debug builds, panics if `month` is not in the range 1-12.
+/// In release builds, returns 30 as a fallback for invalid months.
+///
+/// This function should only be called with pre-validated month values.
 fn days_in_month(year: u32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -634,7 +786,17 @@ fn days_in_month(year: u32, month: u32) -> u32 {
                 28
             }
         }
-        _ => 30, // Fallback, shouldn't happen with validated input
+        _ => {
+            // This should never happen with validated input.
+            // Panic in debug builds to catch invariant violations during testing.
+            debug_assert!(
+                false,
+                "days_in_month called with invalid month {}: expected 1-12",
+                month
+            );
+            // In release builds, return a safe fallback
+            30
+        }
     }
 }
 
@@ -673,9 +835,10 @@ fn try_parse_x509_parser_format(s: &str) -> Option<String> {
 
     validate_datetime_components(year, month, day, hour, minute, second)?;
 
+    // Normalize leap seconds (60) to 59 for broader parser compatibility
     Some(format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, month, day, hour, minute, second
+        year, month, day, hour, minute, second.min(59)
     ))
 }
 
@@ -722,9 +885,10 @@ fn try_parse_openssl_format(s: &str) -> Option<String> {
 
     validate_datetime_components(year, month, day, hour, minute, second)?;
 
+    // Normalize leap seconds (60) to 59 for broader parser compatibility
     Some(format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, month, day, hour, minute, second
+        year, month, day, hour, minute, second.min(59)
     ))
 }
 
@@ -780,7 +944,9 @@ fn validate_datetime_components(
         log::debug!("Invalid minute: {}", minute);
         return None;
     }
-    // Allow 60 for leap second
+    // RFC 3339 allows second=60 for leap seconds, but many parsers don't handle it.
+    // We accept it for input flexibility but will normalize to 59 in the output
+    // (see the format! calls that use `second.min(59)`).
     if second > 60 {
         log::debug!("Invalid second: {}", second);
         return None;
@@ -869,6 +1035,156 @@ pub struct CertificateFields {
     /// - No peer certificate was presented
     /// - Certificate exceeds MAX_CERT_DER_SIZE
     pub cert_der: Vec<u8>,
+}
+
+// ============================================================================
+// DirectoryName SAN Fallback
+// ============================================================================
+
+/// Result of extracting DirectoryName SANs from a DER certificate.
+#[derive(Debug, Clone, Default)]
+pub struct DirectoryNameSans {
+    /// The DirectoryName SANs extracted as RFC 2253 DN strings.
+    pub names: Vec<String>,
+    /// True if any errors occurred during extraction.
+    pub had_errors: bool,
+}
+
+/// Extract DirectoryName Subject Alternative Names from DER-encoded certificate.
+///
+/// This function provides a fallback for OpenSSL/BoringSSL users who need
+/// DirectoryName SANs, which are not accessible through the OpenSSL API.
+///
+/// # Availability
+///
+/// This function requires the `rustls` or `s2n` feature to be enabled.
+/// On OpenSSL/BoringSSL builds, this function returns an empty result with
+/// `had_errors: true` and logs a warning.
+///
+/// # Usage
+///
+/// ```ignore
+/// use pingora_core::utils::tls::extract_directory_name_sans;
+///
+/// // Get cert_der from SslDigest
+/// let digest = stream.ssl_digest().unwrap();
+/// let dir_names = extract_directory_name_sans(&digest.cert_der);
+///
+/// for dn in dir_names.names {
+///     println!("DirectoryName SAN: {}", dn);
+/// }
+/// ```
+///
+/// # Security Note
+///
+/// This function parses DER bytes and may be slow for large certificates.
+/// Only call it when you specifically need DirectoryName SANs.
+///
+/// # Arguments
+/// * `cert_der` - Raw DER-encoded X.509 certificate bytes
+///
+/// # Returns
+/// * `DirectoryNameSans` with extracted names and error status
+#[cfg(any(feature = "rustls", feature = "s2n"))]
+pub fn extract_directory_name_sans(cert_der: &[u8]) -> DirectoryNameSans {
+    use x509_parser::prelude::*;
+
+    if cert_der.is_empty() {
+        return DirectoryNameSans::default();
+    }
+
+    let cert = match X509Certificate::from_der(cert_der) {
+        Ok((_, cert)) => cert,
+        Err(e) => {
+            log::debug!("Failed to parse certificate for DirectoryName extraction: {}", e);
+            return DirectoryNameSans {
+                names: Vec::new(),
+                had_errors: true,
+            };
+        }
+    };
+
+    let mut names = Vec::new();
+
+    // Look for Subject Alternative Name extension
+    if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
+        for gn in &san_ext.value.general_names {
+            if let GeneralName::DirectoryName(dn) = gn {
+                // Convert X500Name to RFC 2253 string
+                names.push(dn.to_string());
+                if names.len() >= MAX_ALT_NAMES {
+                    log::warn!("DirectoryName SAN count exceeded MAX_ALT_NAMES, truncating");
+                    break;
+                }
+            }
+        }
+    }
+
+    DirectoryNameSans {
+        names,
+        had_errors: false,
+    }
+}
+
+/// Fallback for OpenSSL/BoringSSL: returns empty result with error flag.
+#[cfg(not(any(feature = "rustls", feature = "s2n")))]
+pub fn extract_directory_name_sans(cert_der: &[u8]) -> DirectoryNameSans {
+    if !cert_der.is_empty() {
+        log::warn!(
+            "extract_directory_name_sans requires rustls or s2n feature. \
+             Enable one of these features or use an external x509 parser library."
+        );
+    }
+    DirectoryNameSans {
+        names: Vec::new(),
+        had_errors: true,
+    }
+}
+
+/// Check if a DER certificate contains any DirectoryName SANs.
+///
+/// This is a faster check than [`extract_directory_name_sans`] when you
+/// only need to know if DirectoryName SANs exist.
+///
+/// # Availability
+///
+/// This function requires the `rustls` or `s2n` feature to be enabled.
+/// On OpenSSL/BoringSSL builds, this always returns `false`.
+///
+/// # Arguments
+/// * `cert_der` - Raw DER-encoded X.509 certificate bytes
+///
+/// # Returns
+/// * `true` if the certificate has at least one DirectoryName SAN
+/// * `false` if not, or if the certificate couldn't be parsed
+#[cfg(any(feature = "rustls", feature = "s2n"))]
+pub fn has_directory_name_sans(cert_der: &[u8]) -> bool {
+    use x509_parser::prelude::*;
+
+    if cert_der.is_empty() {
+        return false;
+    }
+
+    let cert = match X509Certificate::from_der(cert_der) {
+        Ok((_, cert)) => cert,
+        Err(_) => return false,
+    };
+
+    if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
+        for gn in &san_ext.value.general_names {
+            if matches!(gn, GeneralName::DirectoryName(_)) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Fallback for OpenSSL/BoringSSL: always returns false.
+#[cfg(not(any(feature = "rustls", feature = "s2n")))]
+pub fn has_directory_name_sans(_cert_der: &[u8]) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -1030,11 +1346,12 @@ mod tests {
         }
 
         #[test]
-        fn test_leap_second_allowed() {
-            // Leap seconds (60) should be allowed
+        fn test_leap_second_normalized() {
+            // Leap seconds (60) are accepted as input but normalized to 59 for output
+            // This ensures compatibility with parsers that don't handle leap seconds
             assert_eq!(
                 normalize_time_to_rfc3339("Dec 31 23:59:60 2024 GMT"),
-                Some("2024-12-31T23:59:60Z".to_string())
+                Some("2024-12-31T23:59:59Z".to_string())
             );
         }
 

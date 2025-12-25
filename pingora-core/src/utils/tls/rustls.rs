@@ -61,9 +61,20 @@ pub fn get_organization_x509(x509cert: &X509Certificate<'_>) -> Option<String> {
 
 /// Return the organization associated with the X509 certificate (as bytes).
 /// see https://en.wikipedia.org/wiki/X.509#Structure_of_a_certificate
+///
+/// # Errors
+/// Returns an error if the certificate cannot be parsed as valid DER-encoded X.509.
 pub fn get_organization_serial_bytes(cert: &[u8]) -> Result<(Option<String>, String)> {
+    use pingora_error::{Error, ErrorType::InvalidCert};
+
     let (_, x509cert) = x509_parser::certificate::X509Certificate::from_der(cert)
-        .expect("Failed to parse certificate from DER format.");
+        .map_err(|e| {
+            Error::because(
+                InvalidCert,
+                "Failed to parse certificate from DER format",
+                e,
+            )
+        })?;
 
     get_organization_serial_x509(&x509cert)
 }
@@ -285,11 +296,20 @@ pub fn extract_certificate_fields(cert: &[u8]) -> CertificateFields {
     let x509cert = match x509_parser::certificate::X509Certificate::from_der(cert) {
         Ok((_, cert)) => cert,
         Err(e) => {
-            // Security: Log at warn level so operators can detect malformed certificates
+            // Security: Log at warn level so operators can detect malformed certificates.
+            // Only log the error kind, not the full debug representation which may
+            // contain partial certificate data that could be sensitive.
+            let error_kind = match &e {
+                x509_parser::nom::Err::Incomplete(_) => "incomplete data".to_string(),
+                x509_parser::nom::Err::Error(inner) | x509_parser::nom::Err::Failure(inner) => {
+                    // BerError Display is safe and doesn't include raw data
+                    format!("{}", inner)
+                }
+            };
             log::warn!(
-                "Failed to parse DER certificate ({} bytes): {:?}",
+                "Failed to parse DER certificate ({} bytes): {}",
                 cert.len(),
-                e
+                error_kind
             );
             return CertificateFields::default();
         }
@@ -372,13 +392,20 @@ pub struct WrappedX509 {
     cert: X509Certificate<'this>,
 }
 
-fn parse_x509<C>(raw_cert: &C) -> X509Certificate<'_>
+fn parse_x509<C>(raw_cert: &C) -> Result<X509Certificate<'_>>
 where
     C: AsRef<[u8]>,
 {
+    use pingora_error::{Error, ErrorType::InvalidCert};
     X509Certificate::from_der(raw_cert.as_ref())
-        .expect("Failed to parse certificate from DER format.")
-        .1
+        .map(|(_, cert)| cert)
+        .map_err(|e| {
+            Error::because(
+                InvalidCert,
+                "Failed to parse certificate from DER format",
+                e,
+            )
+        })
 }
 
 impl Clone for CertKey {
@@ -388,7 +415,12 @@ impl Clone for CertKey {
             certificates: self
                 .certificates
                 .iter()
-                .map(|wrapper| WrappedX509::new(wrapper.borrow_raw_cert().clone(), parse_x509))
+                .filter_map(|wrapper| {
+                    WrappedX509::try_new(wrapper.borrow_raw_cert().clone(), |raw| {
+                        parse_x509(raw)
+                    })
+                    .ok()
+                })
                 .collect::<Vec<_>>(),
         }
     }
@@ -396,19 +428,32 @@ impl Clone for CertKey {
 
 impl CertKey {
     /// Create a new `CertKey` given a list of certificates and a private key.
-    pub fn new(certificates: Vec<Vec<u8>>, key: Vec<u8>) -> CertKey {
-        assert!(
-            !certificates.is_empty() && !certificates.first().unwrap().is_empty(),
-            "expected a non-empty vector of certificates in CertKey::new"
-        );
+    ///
+    /// # Errors
+    /// Returns an error if any certificate fails to parse as valid X.509 DER.
+    pub fn new(certificates: Vec<Vec<u8>>, key: Vec<u8>) -> Result<CertKey> {
+        use pingora_error::{Error, ErrorType::InvalidCert};
 
-        CertKey {
-            key,
-            certificates: certificates
-                .into_iter()
-                .map(|raw_cert| WrappedX509::new(raw_cert, parse_x509))
-                .collect::<Vec<_>>(),
+        if certificates.is_empty() || certificates.first().map(|c| c.is_empty()).unwrap_or(true) {
+            return Err(Error::explain(
+                InvalidCert,
+                "expected a non-empty vector of certificates in CertKey::new",
+            ));
         }
+
+        let parsed_certs: Result<Vec<WrappedX509>> = certificates
+            .into_iter()
+            .map(|raw_cert| {
+                WrappedX509::try_new(raw_cert, |raw| parse_x509(raw)).map_err(|e| {
+                    Error::because(InvalidCert, "Failed to parse certificate in CertKey", e)
+                })
+            })
+            .collect();
+
+        Ok(CertKey {
+            key,
+            certificates: parsed_certs?,
+        })
     }
 
     /// Peek at the leaf certificate.

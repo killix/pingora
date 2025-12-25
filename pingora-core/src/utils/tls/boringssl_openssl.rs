@@ -314,9 +314,13 @@ fn san_to_string(san: &crate::tls::x509::GeneralName) -> Option<String> {
     // We can't distinguish which unsupported type this is, but DirectoryName
     // is the most common authentication-relevant type that's missing.
     //
+    // IMPORTANT: This is a known limitation of the OpenSSL backend. If you're using
+    // mTLS and your certificates use DirectoryName SANs for identity, you MUST:
+    // 1. Use the Rustls or S2N backend instead (they support DirectoryName), OR
+    // 2. Parse the cert_der field directly with x509_parser crate
+    //
     // Log at warn level with is_auth_relevant=true since this could be DirectoryName.
-    // Users who need this should parse cert_der with x509_parser.
-    log_skipped_san_type("Unknown (possibly DirectoryName)", true);
+    log_skipped_san_type("OpenSSL-unsupported-SAN (possibly DirectoryName)", true);
     None
 }
 

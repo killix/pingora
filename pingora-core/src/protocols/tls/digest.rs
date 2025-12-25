@@ -60,6 +60,52 @@
 //! To prevent memory exhaustion from maliciously crafted certificates, SAN and IAN
 //! extraction is limited to 100 entries per certificate. Excess entries are logged and
 //! truncated. The `alt_names_truncated` field indicates whether truncation occurred.
+//!
+//! # Security Threat Model
+//!
+//! ## Assumptions
+//! - The TLS library (OpenSSL/BoringSSL/Rustls/S2N) correctly parses and validates certificates
+//! - Certificate verification policy is configured appropriately (verify_cert, verify_hostname)
+//! - The underlying transport is secure (TLS handshake completed successfully)
+//!
+//! ## Threats Addressed
+//!
+//! ### Memory Exhaustion (DoS)
+//! Maliciously crafted certificates could contain:
+//! - Thousands of SANs → Limited to [`MAX_ALT_NAMES`](crate::utils::tls::MAX_ALT_NAMES) (100)
+//! - Oversized DER data → Limited to [`MAX_CERT_DER_SIZE`](crate::utils::tls::MAX_CERT_DER_SIZE) (64KB)
+//! - Very long DN strings → Limited to [`MAX_STRING_FIELD_SIZE`](crate::utils::tls::MAX_STRING_FIELD_SIZE) (8KB)
+//! - Long individual SAN entries → Limited to [`MAX_SAN_ENTRY_SIZE`](crate::utils::tls::MAX_SAN_ENTRY_SIZE) (2KB)
+//!
+//! ### Timing Attacks on Certificate Pinning
+//! The [`SslDigest::verify_fingerprint`] method uses constant-time comparison to prevent
+//! timing side-channels when validating certificate fingerprints.
+//!
+//! ### Log Injection / Information Disclosure
+//! - Error messages from certificate parsing do not include raw certificate bytes
+//! - Skipped SAN types log only the type name, not values
+//!
+//! ## Threats NOT Addressed (User Responsibility)
+//!
+//! ### Certificate Revocation
+//! This module does not check CRL or OCSP status. Configure your TLS library appropriately.
+//!
+//! ### Time Validity
+//! The `not_before` and `not_after` fields are provided but NOT automatically enforced.
+//! Applications must implement their own validity checks if needed.
+//!
+//! ### Race Conditions
+//! The [`SslDigest`] is captured at handshake time. If the underlying connection is reused
+//! or the digest is shared across threads, the certificate data may become stale.
+//!
+//! ## Monitoring Recommendations
+//!
+//! Monitor these metrics in production:
+//! - [`san_truncation_count()`](crate::utils::tls::san_truncation_count) - frequent truncation may indicate attack
+//! - [`skipped_san_type_count()`](crate::utils::tls::skipped_san_type_count) - unexpected skips may indicate mTLS issues
+//! - [`string_truncation_count()`](crate::utils::tls::string_truncation_count) - oversized DN fields
+//!
+//! See the Prometheus metrics example in module documentation for setup.
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -85,6 +131,36 @@ use std::sync::Arc;
 /// See the [module-level documentation](self) for details on format differences
 /// between TLS backends. For reliable certificate identity comparison, prefer
 /// using `cert_digest` over string fields.
+///
+/// # Memory Considerations
+///
+/// Each `SslDigest` can store up to 64KB of certificate data in the [`cert_der`](Self::cert_der)
+/// field. For high-connection-count servers (e.g., thousands of concurrent connections),
+/// this can add up to significant memory usage:
+///
+/// | Connections | cert_der Memory (worst case) |
+/// |-------------|------------------------------|
+/// | 1,000       | 64 MB                        |
+/// | 10,000      | 640 MB                       |
+/// | 100,000     | 6.4 GB                       |
+///
+/// **Recommendation**: For memory-constrained deployments or servers handling many
+/// concurrent connections where raw certificate access is not needed, use
+/// [`SslDigest::builder()`] with [`skip_cert_der(true)`](SslDigestBuilder::skip_cert_der):
+///
+/// ```ignore
+/// // In your TLS configuration code:
+/// let digest = SslDigest::builder()
+///     .cipher(cipher)
+///     .version(version)
+///     .skip_cert_der(true)  // Don't store raw DER - saves up to 64KB per connection
+///     .build();
+/// ```
+///
+/// The `cert_der` field is only needed if you require:
+/// - Access to certificate extensions not exposed via other fields
+/// - DirectoryName SANs on OpenSSL/BoringSSL (requires manual DER parsing)
+/// - Forwarding the raw certificate to other services
 #[derive(Clone, Debug)]
 pub struct SslDigest {
     /// The cipher used
@@ -307,11 +383,11 @@ impl SslDigest {
     /// * `false` - No certificate, length mismatch, or content doesn't match
     ///
     /// # Security Note
-    /// This comparison is performed in constant time to prevent timing-based
-    /// side-channel attacks. The function:
-    /// - Always iterates over all bytes of both inputs
-    /// - Uses bitwise operations that don't short-circuit
-    /// - Returns the result only after all comparisons complete
+    /// This comparison uses the `subtle` crate for cryptographically secure
+    /// constant-time comparison. The function:
+    /// - Never short-circuits based on match position
+    /// - Uses the `subtle::ConstantTimeEq` trait for byte-level comparison
+    /// - Prevents timing side-channel attacks on certificate pinning
     ///
     /// # Example
     /// ```ignore
@@ -321,41 +397,19 @@ impl SslDigest {
     /// }
     /// ```
     pub fn verify_fingerprint(&self, expected: &[u8]) -> bool {
-        // Constant-time comparison that doesn't leak length or presence information
-        //
-        // We accumulate differences in `result` and track length match separately.
-        // The final check combines both conditions in constant time.
+        use subtle::ConstantTimeEq;
 
-        let digest = &self.cert_digest;
-        let digest_len = digest.len();
-        let expected_len = expected.len();
-
-        // Use XOR to accumulate differences - any bit difference sets bits in result
-        let mut result = 0u8;
-
-        // Always iterate over the longer of the two to avoid timing leaks
-        let max_len = digest_len.max(expected_len);
-
-        for i in 0..max_len {
-            // Use 0xFF as a sentinel for out-of-bounds access
-            // This ensures we always do the same work regardless of lengths
-            let a = digest.get(i).copied().unwrap_or(0xFF);
-            let b = expected.get(i).copied().unwrap_or(0x00);
-            result |= a ^ b;
+        // Early exit for empty digest (no certificate presented)
+        // This is not a timing leak since the presence of a certificate
+        // is not secret information
+        if self.cert_digest.is_empty() {
+            return false;
         }
 
-        // Both conditions must be true:
-        // 1. No byte differences found (result == 0)
-        // 2. Lengths match exactly
-        // 3. Neither input is empty (prevents matching two empty slices)
-        //
-        // Combine checks in a way that doesn't short-circuit
-        let length_match = (digest_len == expected_len) as u8;
-        let not_empty = (!digest.is_empty()) as u8;
-        let no_diff = (result == 0) as u8;
-
-        // All three conditions must be 1 (true)
-        (length_match & not_empty & no_diff) == 1
+        // Use subtle crate for constant-time comparison
+        // ct_eq returns a Choice type that implements Into<bool>
+        // The comparison is constant-time regardless of where differences occur
+        self.cert_digest.ct_eq(expected).into()
     }
 
     /// Check if a peer certificate was presented.
@@ -480,7 +534,31 @@ impl SslDigestBuilder {
     /// Set the certificate validity start time (notBefore).
     ///
     /// Expected format: RFC 3339 / ISO 8601 (e.g., `"2024-01-15T00:00:00Z"`)
+    ///
+    /// # Validation
+    ///
+    /// In debug builds, this method will log a warning if the provided string
+    /// does not appear to be in RFC 3339 format. This helps catch configuration
+    /// errors early during development.
+    ///
+    /// Valid examples:
+    /// - `"2024-01-15T00:00:00Z"` (UTC)
+    /// - `"2024-01-15T00:00:00+00:00"` (explicit UTC offset)
+    ///
+    /// Invalid examples (will warn):
+    /// - `"Jan 15 2024"` (wrong format)
+    /// - `"2024/01/15"` (wrong separators)
     pub fn not_before(mut self, not_before: Option<String>) -> Self {
+        #[cfg(debug_assertions)]
+        if let Some(ref s) = not_before {
+            if !s.is_empty() && !Self::is_rfc3339_like(s) {
+                log::warn!(
+                    "SslDigestBuilder::not_before received non-RFC3339 format: '{}'. \
+                     Expected format like '2024-01-15T00:00:00Z'",
+                    s
+                );
+            }
+        }
         self.not_before = not_before;
         self
     }
@@ -488,9 +566,53 @@ impl SslDigestBuilder {
     /// Set the certificate validity end time (notAfter).
     ///
     /// Expected format: RFC 3339 / ISO 8601 (e.g., `"2025-01-15T23:59:59Z"`)
+    ///
+    /// # Validation
+    ///
+    /// In debug builds, this method will log a warning if the provided string
+    /// does not appear to be in RFC 3339 format. This helps catch configuration
+    /// errors early during development.
+    ///
+    /// Valid examples:
+    /// - `"2025-01-15T23:59:59Z"` (UTC)
+    /// - `"2025-01-15T23:59:59+00:00"` (explicit UTC offset)
+    ///
+    /// Invalid examples (will warn):
+    /// - `"Jan 15 2025"` (wrong format)
+    /// - `"2025/01/15"` (wrong separators)
     pub fn not_after(mut self, not_after: Option<String>) -> Self {
+        #[cfg(debug_assertions)]
+        if let Some(ref s) = not_after {
+            if !s.is_empty() && !Self::is_rfc3339_like(s) {
+                log::warn!(
+                    "SslDigestBuilder::not_after received non-RFC3339 format: '{}'. \
+                     Expected format like '2025-01-15T23:59:59Z'",
+                    s
+                );
+            }
+        }
         self.not_after = not_after;
         self
+    }
+
+    /// Quick check if a string appears to be RFC 3339 format.
+    ///
+    /// This is a heuristic check, not a full validation. It looks for:
+    /// - Contains 'T' separator
+    /// - Has reasonable length (at least 20 chars for "YYYY-MM-DDTHH:MM:SSZ")
+    /// - Ends with 'Z' or timezone offset pattern
+    #[cfg(debug_assertions)]
+    fn is_rfc3339_like(s: &str) -> bool {
+        // Must contain 'T' separator
+        if !s.contains('T') {
+            return false;
+        }
+        // Must be long enough
+        if s.len() < 20 {
+            return false;
+        }
+        // Must end with Z or have + or - for timezone offset
+        s.ends_with('Z') || s.contains('+') || s[10..].contains('-')
     }
 
     /// Set the raw DER-encoded certificate bytes.
@@ -508,22 +630,47 @@ impl SslDigestBuilder {
     /// When set to `true`, the `cert_der` field will be empty in the built
     /// [`SslDigest`], regardless of any value passed to [`cert_der()`](Self::cert_der).
     ///
-    /// # Use Cases
+    /// # When to Use
     ///
-    /// - **Memory optimization**: For servers handling many concurrent connections,
-    ///   skipping `cert_der` storage can significantly reduce memory usage
-    ///   (up to 64KB per connection).
-    /// - **When raw cert access is not needed**: If you only need parsed fields
-    ///   like `subject_name`, `common_name`, etc.
+    /// **RECOMMENDED** for most deployments. Consider using `skip_cert_der(true)` if:
     ///
-    /// # Trade-offs
+    /// - You're running a high-connection-count server (1000+ concurrent connections)
+    /// - You don't need to access raw certificate bytes after the handshake
+    /// - You're not using DirectoryName SANs on OpenSSL/BoringSSL
+    /// - Memory usage is a concern
     ///
-    /// When `skip_cert_der` is `true`:
-    /// - You cannot access DirectoryName SANs with OpenSSL (they require DER parsing)
-    /// - You cannot perform additional custom certificate parsing
-    /// - You cannot forward the raw certificate to other services
+    /// # Memory Savings
     ///
-    /// Default is `false` (store cert_der).
+    /// Each certificate can be up to 64KB. With `skip_cert_der(true)`:
+    ///
+    /// | Connections | Memory Saved |
+    /// |-------------|--------------|
+    /// | 1,000       | Up to 64 MB  |
+    /// | 10,000      | Up to 640 MB |
+    /// | 100,000     | Up to 6.4 GB |
+    ///
+    /// # When to Keep cert_der (use `skip_cert_der(false)`)
+    ///
+    /// Only keep `cert_der` if you specifically need:
+    ///
+    /// 1. **DirectoryName SANs on OpenSSL/BoringSSL**: The OpenSSL API doesn't expose
+    ///    DirectoryName SANs directly. You must parse `cert_der` with `x509_parser`.
+    ///
+    /// 2. **Custom certificate extensions**: If you need to access extensions not
+    ///    exposed via `SslDigest` fields (e.g., custom OIDs, policy constraints).
+    ///
+    /// 3. **Certificate forwarding**: If you need to forward the raw certificate
+    ///    to another service for validation or logging.
+    ///
+    /// 4. **Audit/compliance logging**: If you need to log the full certificate
+    ///    for compliance purposes.
+    ///
+    /// # Default
+    ///
+    /// Default is `false` (store cert_der) for backward compatibility.
+    ///
+    /// **Note**: Future major versions may change the default to `true` for better
+    /// out-of-the-box memory efficiency. Plan accordingly if you depend on `cert_der`.
     pub fn skip_cert_der(mut self, skip: bool) -> Self {
         self.skip_cert_der = skip;
         self
@@ -853,6 +1000,152 @@ mod tests {
                 .build();
 
             assert!(digest.alt_names_truncated);
+        }
+    }
+
+    /// Security-focused tests for SslDigest
+    mod security_tests {
+        use super::*;
+
+        #[test]
+        fn test_verify_fingerprint_timing_safety() {
+            // Verify that verification with different input lengths
+            // doesn't short-circuit (constant-time behavior)
+            let digest = create_test_digest(vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+
+            // All these should take approximately the same time
+            // (can't really test timing here, but verify correctness)
+            assert!(!digest.verify_fingerprint(&[0x01]));
+            assert!(!digest.verify_fingerprint(&[0x01, 0x02]));
+            assert!(!digest.verify_fingerprint(&[0x01, 0x02, 0x03]));
+            assert!(!digest.verify_fingerprint(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09]));
+            assert!(digest.verify_fingerprint(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]));
+        }
+
+        #[test]
+        fn test_empty_cert_der_when_no_peer_cert() {
+            // Verify that when there's no peer certificate, cert_der is empty
+            let digest = SslDigest::builder()
+                .cipher("TLS_AES_256_GCM_SHA384")
+                .version("TLSv1.3")
+                .build();
+
+            assert!(digest.cert_der.is_empty());
+            assert!(!digest.has_peer_certificate());
+        }
+
+        #[test]
+        fn test_all_fields_independent() {
+            // Verify that each field is stored correctly and independently
+            let digest = SslDigest::builder()
+                .cipher("cipher1")
+                .version("version1")
+                .organization(Some("org".to_string()))
+                .serial_number(Some("serial".to_string()))
+                .cert_digest(vec![0x01])
+                .subject_name(Some("subject".to_string()))
+                .issuer_name(Some("issuer".to_string()))
+                .common_name(Some("cn".to_string()))
+                .not_before(Some("2024-01-01T00:00:00Z".to_string()))
+                .not_after(Some("2025-01-01T00:00:00Z".to_string()))
+                .subject_alt_names(vec!["san1".to_string(), "san2".to_string()])
+                .issuer_alt_names(vec!["ian1".to_string()])
+                .cert_der(vec![0x30])
+                .build();
+
+            // Verify each field
+            assert_eq!(digest.cipher, "cipher1");
+            assert_eq!(digest.version, "version1");
+            assert_eq!(digest.organization, Some("org".to_string()));
+            assert_eq!(digest.serial_number, Some("serial".to_string()));
+            assert_eq!(digest.cert_digest, vec![0x01]);
+            assert_eq!(digest.subject_name, Some("subject".to_string()));
+            assert_eq!(digest.issuer_name, Some("issuer".to_string()));
+            assert_eq!(digest.common_name, Some("cn".to_string()));
+            assert_eq!(digest.not_before, Some("2024-01-01T00:00:00Z".to_string()));
+            assert_eq!(digest.not_after, Some("2025-01-01T00:00:00Z".to_string()));
+            assert_eq!(digest.subject_alt_names, vec!["san1", "san2"]);
+            assert_eq!(digest.issuer_alt_names, vec!["ian1"]);
+            assert_eq!(digest.cert_der, vec![0x30]);
+        }
+
+        #[test]
+        fn test_legacy_constructor_compatibility() {
+            // Verify that the legacy constructor still works
+            let digest = SslDigest::new(
+                "cipher",
+                "version",
+                Some("org".to_string()),
+                Some("serial".to_string()),
+                vec![0x01, 0x02],
+            );
+
+            assert_eq!(digest.cipher, "cipher");
+            assert_eq!(digest.version, "version");
+            assert_eq!(digest.organization, Some("org".to_string()));
+            assert_eq!(digest.serial_number, Some("serial".to_string()));
+            assert_eq!(digest.cert_digest, vec![0x01, 0x02]);
+            // New fields should be None/empty
+            assert!(digest.subject_name.is_none());
+            assert!(digest.issuer_name.is_none());
+            assert!(digest.common_name.is_none());
+            assert!(digest.subject_alt_names.is_empty());
+            assert!(digest.issuer_alt_names.is_empty());
+            assert!(digest.not_before.is_none());
+            assert!(digest.not_after.is_none());
+            assert!(digest.cert_der.is_empty());
+        }
+    }
+
+    /// Tests for mTLS-specific functionality
+    mod mtls_tests {
+        use super::*;
+
+        #[test]
+        fn test_mtls_authentication_fields_available() {
+            // Verify all fields needed for mTLS authentication are accessible
+            let digest = SslDigest::builder()
+                .cipher("TLS_AES_256_GCM_SHA384")
+                .version("TLSv1.3")
+                .subject_name(Some("CN=client.example.com,O=Example Inc".to_string()))
+                .common_name(Some("client.example.com".to_string()))
+                .subject_alt_names(vec!["client.example.com".to_string(), "alt.example.com".to_string()])
+                .issuer_name(Some("CN=Example CA,O=Example Inc".to_string()))
+                .serial_number(Some("01AB".to_string()))
+                .cert_digest(vec![0xab; 32]) // SHA-256 is 32 bytes
+                .not_before(Some("2024-01-01T00:00:00Z".to_string()))
+                .not_after(Some("2025-01-01T00:00:00Z".to_string()))
+                .cert_der(vec![0x30, 0x82]) // Minimal DER
+                .build();
+
+            // All authentication-relevant fields should be available
+            assert!(digest.subject_name.is_some());
+            assert!(digest.common_name.is_some());
+            assert!(!digest.subject_alt_names.is_empty());
+            assert!(digest.issuer_name.is_some());
+            assert!(digest.serial_number.is_some());
+            assert!(digest.has_peer_certificate());
+            assert!(digest.not_before.is_some());
+            assert!(digest.not_after.is_some());
+            assert!(!digest.cert_der.is_empty());
+        }
+
+        #[test]
+        fn test_fingerprint_for_certificate_pinning() {
+            // Test fingerprint verification for certificate pinning use case
+            let expected_fp = vec![0xab; 32]; // SHA-256
+            let digest = SslDigest::builder()
+                .cipher("TLS_AES_256_GCM_SHA384")
+                .version("TLSv1.3")
+                .cert_digest(expected_fp.clone())
+                .build();
+
+            // Pinning should succeed with correct fingerprint
+            assert!(digest.verify_fingerprint(&expected_fp));
+
+            // Pinning should fail with wrong fingerprint
+            let wrong_fp = vec![0xcd; 32];
+            assert!(!digest.verify_fingerprint(&wrong_fp));
         }
     }
 }
