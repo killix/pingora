@@ -32,6 +32,22 @@ pub trait ProxyHttp {
     /// The per request object to share state across the different filters
     type CTX;
 
+    /// Enable async body filter variants.
+    ///
+    /// When set to `true`, the async methods `response_body_filter_async()` and
+    /// `upstream_response_body_filter_async()` will be called instead of their
+    /// sync counterparts.
+    ///
+    /// # Performance
+    ///
+    /// Compile-time dispatch ensures zero overhead for sync users (the async branch
+    /// is completely eliminated by the compiler when this is `false`).
+    ///
+    /// # Default
+    ///
+    /// `false` - uses sync filter methods (existing behavior)
+    const USE_ASYNC_BODY_FILTERS: bool = false;
+
     /// Define how the `ctx` should be created.
     fn new_ctx(&self) -> Self::CTX;
 
@@ -373,6 +389,30 @@ pub trait ProxyHttp {
         Ok(None)
     }
 
+    /// Async variant of [Self::upstream_response_body_filter()].
+    ///
+    /// This method is called instead of `upstream_response_body_filter()` when
+    /// [`USE_ASYNC_BODY_FILTERS`](Self::USE_ASYNC_BODY_FILTERS) is set to `true`.
+    ///
+    /// The async nature allows performing I/O operations (database queries,
+    /// cache lookups, external API calls) without blocking the proxy thread.
+    ///
+    /// # Default Implementation
+    ///
+    /// Delegates to the sync [`upstream_response_body_filter()`](Self::upstream_response_body_filter) method.
+    async fn upstream_response_body_filter_async(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<Duration>>
+    where
+        Self::CTX: Send + Sync,
+    {
+        self.upstream_response_body_filter(session, body, end_of_stream, ctx)
+    }
+
     /// Similar to [Self::upstream_response_filter()] but for response trailers
     fn upstream_response_trailer_filter(
         &self,
@@ -395,6 +435,30 @@ pub trait ProxyHttp {
         Self::CTX: Send + Sync,
     {
         Ok(None)
+    }
+
+    /// Async variant of [Self::response_body_filter()].
+    ///
+    /// This method is called instead of `response_body_filter()` when
+    /// [`USE_ASYNC_BODY_FILTERS`](Self::USE_ASYNC_BODY_FILTERS) is set to `true`.
+    ///
+    /// The async nature allows performing I/O operations (database queries,
+    /// cache lookups, external API calls) without blocking the proxy thread.
+    ///
+    /// # Default Implementation
+    ///
+    /// Delegates to the sync [`response_body_filter()`](Self::response_body_filter) method.
+    async fn response_body_filter_async(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<Duration>>
+    where
+        Self::CTX: Send + Sync,
+    {
+        self.response_body_filter(session, body, end_of_stream, ctx)
     }
 
     /// Similar to [Self::response_filter()] but for response trailers.

@@ -615,10 +615,15 @@ where
                 }
 
                 let mut data = range_body_filter.filter_body(data);
-                if let Some(duration) = self
-                    .inner
-                    .response_body_filter(session, &mut data, eos, ctx)?
-                {
+                let duration = if SV::USE_ASYNC_BODY_FILTERS {
+                    self.inner
+                        .response_body_filter_async(session, &mut data, eos, ctx)
+                        .await?
+                } else {
+                    self.inner
+                        .response_body_filter(session, &mut data, eos, ctx)?
+                };
+                if let Some(duration) = duration {
                     trace!("delaying downstream response for {duration:?}");
                     time::sleep(duration).await;
                 }

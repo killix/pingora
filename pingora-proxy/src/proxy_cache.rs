@@ -384,10 +384,15 @@ where
                             raw_body
                         };
 
-                        match self
-                            .inner
-                            .response_body_filter(session, &mut body, end, ctx)
-                        {
+                        let filter_result = if SV::USE_ASYNC_BODY_FILTERS {
+                            self.inner
+                                .response_body_filter_async(session, &mut body, end, ctx)
+                                .await
+                        } else {
+                            self.inner
+                                .response_body_filter(session, &mut body, end, ctx)
+                        };
+                        match filter_result {
                             Ok(Some(duration)) => {
                                 trace!("delaying response for {duration:?}");
                                 time::sleep(duration).await;
